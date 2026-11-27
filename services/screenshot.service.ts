@@ -1,9 +1,25 @@
 'use strict';
 
-import moleculer, { Context } from 'moleculer';
+import moleculer, { Context, Errors } from 'moleculer';
 import { Action, Service } from 'moleculer-decorators';
 import { IMAGE_FILE_EXTENTIONS } from '../types';
 import { toReadableStream } from '../utils';
+
+// Runs in browserless: the url selects items[0], and the page's __screenshotBatch.show switches to the rest.
+const BATCH_FUNCTION = `module.exports = async ({ page, context }) => {
+  const { url, items, width, height, quality, readyTimeout } = context;
+  await page.setViewport({ width, height });
+  await page.goto(url, { waitUntil: 'networkidle0', timeout: readyTimeout });
+  await page.waitForSelector('body[data-batch-ready="true"]', { timeout: readyTimeout });
+  const shoot = () => page.screenshot({ type: 'jpeg', quality, encoding: 'base64' });
+  const images = [await shoot()];
+  for (const item of items.slice(1)) {
+    await page.evaluate((next) => window.__screenshotBatch.show(next), item);
+    await page.waitForNetworkIdle({ idleTime: 500, timeout: readyTimeout });
+    images.push(await shoot());
+  }
+  return { data: { images }, type: 'application/json' };
+};`;
 
 @Service({
   name: 'screenshot',
@@ -162,5 +178,46 @@ export default class ScreenshotService extends moleculer.Service {
       })
       .then((response) => response?.body?.getReader?.())
       .then((stream) => toReadableStream(stream));
+  }
+
+  @Action({
+    params: {
+      url: { type: 'url' },
+      items: { type: 'array', min: 1, max: 50, items: 'object' },
+      width: { type: 'number', convert: true, optional: true, default: 1280, max: 4000 },
+      height: { type: 'number', convert: true, optional: true, default: 720, max: 4000 },
+      quality: { type: 'number', convert: true, optional: true, default: 75, min: 0, max: 100 },
+      readyTimeout: { type: 'number', convert: true, optional: true, default: 120000 },
+    },
+    rest: ['POST /batch'],
+    timeout: 0,
+  })
+  async batch(
+    ctx: Context<{
+      url: string;
+      items: object[];
+      width: number;
+      height: number;
+      quality: number;
+      readyTimeout: number;
+    }>,
+  ): Promise<{ images: string[] }> {
+    const host = process.env.CHROME_API_ENDPOINT || 'http://localhost:9321';
+    const response = await fetch(`${host}/function`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: BATCH_FUNCTION, context: ctx.params }),
+    });
+
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '');
+      throw new Errors.MoleculerError(
+        `Screenshot batch failed with ${response.status}: ${detail.slice(0, 300)}`,
+        502,
+        'SCREENSHOT_BATCH_FAILED',
+      );
+    }
+
+    return response.json();
   }
 }
