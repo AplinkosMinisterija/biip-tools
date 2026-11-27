@@ -1,10 +1,21 @@
 import { EventEmitter } from 'events';
-import { ServiceBroker } from 'moleculer';
+import { existsSync, writeFileSync } from 'fs';
+import { dirname } from 'path';
+import { Readable } from 'stream';
+import { Errors, ServiceBroker } from 'moleculer';
 
-const page = { goto: jest.fn(), createPDFStream: jest.fn() };
+const page = { goto: jest.fn(), createPDFStream: jest.fn(), setContent: jest.fn(), pdf: jest.fn() };
 const browser = { newPage: jest.fn(async () => page), close: jest.fn(async () => undefined) };
 const connect = jest.fn(async () => browser);
 jest.mock('puppeteer', () => ({ __esModule: true, default: { connect } }));
+
+const openSource = jest.fn();
+const run = jest.fn();
+jest.mock('../utils/vector-export', () => ({
+  allowedSourceHosts: () => ['minio.test'],
+  openSource: (url: string) => openSource(url),
+  run: (command: string, args: string[]) => run(command, args),
+}));
 
 import PdfService from './pdf.service';
 
@@ -75,5 +86,98 @@ describe('pdf.create', () => {
     await broker.call('pdf.create', { url });
     stream.emit('close');
     expect(browser.close).toHaveBeenCalled();
+  });
+});
+
+describe('pdf.merge', () => {
+  const broker = new ServiceBroker({ logger: false });
+  broker.createService(PdfService);
+  const parts = ['http://minio.test/a.pdf?sig=1', 'http://minio.test/b.pdf?sig=2'];
+  let pages: { merged: number; numbers: number };
+
+  beforeAll(() => broker.start());
+  afterAll(() => broker.stop());
+  beforeEach(() => {
+    jest.clearAllMocks();
+    pages = { merged: 3, numbers: 3 };
+    openSource.mockImplementation(async () => Readable.from([Buffer.from('%PDF-1.7')]));
+    run.mockImplementation(async (_command: string, args: string[]) => {
+      if (args[0] === '--show-npages')
+        return `${args[1].endsWith('numbers.pdf') ? pages.numbers : pages.merged}\n`;
+      if (args.includes('--overlay')) writeFileSync(args[args.length - 1], '%PDF-1.7 final');
+      return '';
+    });
+  });
+
+  const merge = (extra: object = {}) =>
+    broker.call('pdf.merge', {
+      parts,
+      footer: '<b>n</b>',
+      ...extra,
+    }) as Promise<NodeJS.ReadableStream>;
+  const qpdfCalls = () => run.mock.calls.map(([, args]) => args as string[]);
+
+  it('joins the parts in order with qpdf', async () => {
+    await merge();
+
+    expect(qpdfCalls()[0]).toEqual([
+      '--empty',
+      '--pages',
+      expect.stringMatching(/part-0\.pdf$/),
+      expect.stringMatching(/part-1\.pdf$/),
+      '--',
+      expect.stringMatching(/merged\.pdf$/),
+    ]);
+  });
+
+  it('prints as many numbered pages as the joined PDF has', async () => {
+    await merge();
+
+    expect((page.setContent.mock.calls[0][0] as string).match(/<div><\/div>/g)).toHaveLength(3);
+    expect(page.pdf).toHaveBeenCalledWith(
+      expect.objectContaining({
+        footerTemplate: '<b>n</b>',
+        displayHeaderFooter: true,
+        path: expect.stringMatching(/numbers\.pdf$/),
+      }),
+    );
+  });
+
+  it('overlays the numbers on the joined PDF', async () => {
+    await merge();
+
+    expect(qpdfCalls()).toContainEqual([
+      expect.stringMatching(/merged\.pdf$/),
+      '--overlay',
+      expect.stringMatching(/numbers\.pdf$/),
+      '--',
+      expect.stringMatching(/final\.pdf$/),
+    ]);
+  });
+
+  it('refuses to save a PDF whose numbers do not line up with its pages', async () => {
+    pages.numbers = 4;
+
+    await expect(merge()).rejects.toThrow('page');
+  });
+
+  it('refuses a part from a host that is not allowed, before downloading anything', async () => {
+    await expect(
+      broker.call('pdf.merge', { parts: ['http://evil.test/x.pdf'], footer: '' }),
+    ).rejects.toBeInstanceOf(Errors.MoleculerClientError);
+    expect(openSource).not.toHaveBeenCalled();
+  });
+
+  it('removes its temp files once the PDF has been read', async () => {
+    const stream = await merge();
+    const dir = dirname(qpdfCalls()[0][5]);
+    expect(existsSync(dir)).toBe(true);
+
+    await new Promise((resolve) => {
+      stream.on('close', resolve);
+      stream.resume();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(existsSync(dir)).toBe(false);
   });
 });

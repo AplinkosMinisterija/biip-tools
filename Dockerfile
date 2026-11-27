@@ -2,7 +2,7 @@
 FROM node:20-alpine as base
 
 # The grep fails the build if GDAL here cannot WRITE OpenFileGDB (needs >=3.6).
-RUN apk add --no-cache git gdal-tools zip \
+RUN apk add --no-cache git gdal-tools zip qpdf \
     && ogrinfo --formats | grep -qE '^ *OpenFileGDB .*\(rw'
 
 # Stage 2: Builder image

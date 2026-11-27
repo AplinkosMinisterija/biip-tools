@@ -29,7 +29,7 @@ function maxSourceBytes(): number {
 }
 
 // Fail closed: an unconfigured deployment fetches nothing and stays inline-only.
-function allowedSourceHosts(): string[] {
+export function allowedSourceHosts(): string[] {
   return (process.env.VECTOR_EXPORT_SOURCE_HOSTS || '')
     .split(',')
     .map((host) => host.trim().toLowerCase())
@@ -664,7 +664,8 @@ async function attachStyles(
   if (format.styling === 'none') return;
 
   try {
-    if (format.styling === 'table') await run('ogrinfo', [target, '-sql', QGIS_STYLE_TABLE], { logger });
+    if (format.styling === 'table')
+      await run('ogrinfo', [target, '-sql', QGIS_STYLE_TABLE], { logger });
 
     for (const layer of layers) {
       const sidecar = format.styling === 'sidecar';
@@ -685,7 +686,9 @@ async function attachStyles(
           '-sql',
           'INSERT INTO layer_styles (f_table_catalog, f_table_schema, f_table_name, ' +
             'f_geometry_column, styleName, styleQML, useAsDefault) VALUES ' +
-            `('', '', ${quoteSql(layer.name)}, 'geom', ${quoteSql(layer.name)}, ${quoteSql(qml)}, 1)`,
+            `('', '', ${quoteSql(layer.name)}, 'geom', ${quoteSql(layer.name)}, ${quoteSql(
+              qml,
+            )}, 1)`,
         ],
         { logger },
       );
@@ -717,7 +720,7 @@ function sourceIdleMs(): number {
   return Number(process.env.VECTOR_EXPORT_SOURCE_IDLE_MS) || DEFAULT_SOURCE_IDLE_MS;
 }
 
-function openSource(url: string): Promise<IncomingMessage> {
+export function openSource(url: string): Promise<IncomingMessage> {
   const get = url.startsWith('https:') ? httpsGet : httpGet;
 
   return new Promise<IncomingMessage>((resolve, reject) => {
@@ -830,7 +833,7 @@ interface RunOptions {
 // would otherwise be packaged, uploaded and announced as a finished export.
 const SUBPROCESS_ERROR_LINE = /^ERROR \d+/m;
 
-function run(command: string, args: string[], { cwd, logger }: RunOptions) {
+export function run(command: string, args: string[], { cwd, logger }: RunOptions = {}) {
   return new Promise<string>((resolve, reject) => {
     const child = spawn(command, args, {
       cwd,
