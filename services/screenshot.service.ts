@@ -3,7 +3,7 @@
 import moleculer, { Context, Errors } from 'moleculer';
 import { Action, Service } from 'moleculer-decorators';
 import { IMAGE_FILE_EXTENTIONS } from '../types';
-import { toReadableStream } from '../utils';
+import { postJson, readText, toReadableStream } from '../utils';
 
 // Runs in browserless: the url selects items[0], and the page's __screenshotBatch.show switches to the rest.
 const BATCH_FUNCTION = `module.exports = async ({ page, context }) => {
@@ -187,7 +187,13 @@ export default class ScreenshotService extends moleculer.Service {
       width: { type: 'number', convert: true, optional: true, default: 1280, max: 4000 },
       height: { type: 'number', convert: true, optional: true, default: 720, max: 4000 },
       quality: { type: 'number', convert: true, optional: true, default: 75, min: 0, max: 100 },
-      readyTimeout: { type: 'number', convert: true, optional: true, default: 120000 },
+      readyTimeout: {
+        type: 'number',
+        convert: true,
+        optional: true,
+        default: 120000,
+        max: 300000,
+      },
     },
     rest: ['POST /batch'],
     timeout: 0,
@@ -203,21 +209,21 @@ export default class ScreenshotService extends moleculer.Service {
     }>,
   ): Promise<{ images: string[] }> {
     const host = process.env.CHROME_API_ENDPOINT || 'http://localhost:9321';
-    const response = await fetch(`${host}/function`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: BATCH_FUNCTION, context: ctx.params }),
+    const response = await postJson(`${host}/function`, {
+      code: BATCH_FUNCTION,
+      context: ctx.params,
     });
+    const text = await readText(response);
+    const status = response.statusCode || 0;
 
-    if (!response.ok) {
-      const detail = await response.text().catch(() => '');
+    if (status < 200 || status > 299) {
       throw new Errors.MoleculerError(
-        `Screenshot batch failed with ${response.status}: ${detail.slice(0, 300)}`,
+        `Screenshot batch failed with ${status}: ${text.slice(0, 300)}`,
         502,
         'SCREENSHOT_BATCH_FAILED',
       );
     }
 
-    return response.json();
+    return JSON.parse(text);
   }
 }
