@@ -180,4 +180,30 @@ describe('pdf.merge', () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(existsSync(dir)).toBe(false);
   });
+
+  it('refuses a part that is not a PDF', async () => {
+    openSource.mockImplementation(async () => Readable.from([Buffer.from('<html>error</html>')]));
+
+    await expect(merge()).rejects.toThrow('not a PDF');
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('refuses a part larger than the limit', async () => {
+    process.env.PDF_MERGE_MAX_PART_BYTES = '16';
+    openSource.mockImplementation(async () =>
+      Readable.from([Buffer.from('%PDF-1.7 ' + 'x'.repeat(64))]),
+    );
+
+    await expect(merge()).rejects.toThrow('larger than');
+    delete process.env.PDF_MERGE_MAX_PART_BYTES;
+  });
+
+  it.each(['0', 'abc', '200001'])('refuses a joined PDF reporting %s pages', async (count) => {
+    run.mockImplementation(async (_command: string, args: string[]) =>
+      args[0] === '--show-npages' ? `${count}\n` : '',
+    );
+
+    await expect(merge()).rejects.toThrow('pages');
+    expect(page.pdf).not.toHaveBeenCalled();
+  });
 });

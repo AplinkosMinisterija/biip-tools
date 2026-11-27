@@ -7,6 +7,7 @@ import { Errors } from 'moleculer';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import puppeteer, { Browser, PDFOptions } from 'puppeteer';
+import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { allowedSourceHosts, openSource, run } from '../utils/vector-export';
 
@@ -49,8 +50,44 @@ function connectBrowser(): Promise<Browser> {
   });
 }
 
+const MAX_MERGED_PAGES = 200_000;
+
 async function countPages(path: string) {
-  return Number((await run('qpdf', ['--show-npages', path])).trim());
+  const pages = Number((await run('qpdf', ['--show-npages', path])).trim());
+  if (!Number.isInteger(pages) || pages < 1 || pages > MAX_MERGED_PAGES) {
+    throw new Errors.MoleculerError(
+      `a PDF of ${pages} pages is out of range`,
+      422,
+      'PDF_PAGES_OUT_OF_RANGE',
+    );
+  }
+  return pages;
+}
+
+function maxPartBytes() {
+  return Number(process.env.PDF_MERGE_MAX_PART_BYTES) || 2 * 1024 * 1024 * 1024;
+}
+
+async function downloadPart(url: string, path: string) {
+  const limit = maxPartBytes();
+  let size = 0;
+  let head = Buffer.alloc(0);
+  const checked = new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      size += chunk.length;
+      if (head.length < 5) head = Buffer.concat([head, chunk]).subarray(0, 5);
+      if (head.length >= 5 && head.toString('latin1') !== '%PDF-') {
+        return done(new Errors.MoleculerError('a part is not a PDF', 422, 'PART_NOT_PDF'));
+      }
+      if (size > limit) {
+        return done(
+          new Errors.MoleculerError(`a part is larger than ${limit} bytes`, 413, 'PART_TOO_LARGE'),
+        );
+      }
+      done(null, chunk);
+    },
+  });
+  await pipeline(await openSource(url), checked, createWriteStream(path));
 }
 
 // Chrome numbers pages per print, so a joined PDF gets its numbers from one print of blank pages.
@@ -241,7 +278,7 @@ export default class PdfService extends moleculer.Service {
     try {
       const files = parts.map((_, index) => join(dir, `part-${index}.pdf`));
       for (const [index, url] of parts.entries()) {
-        await pipeline(await openSource(url), createWriteStream(files[index]));
+        await downloadPart(url, files[index]);
       }
 
       const merged = join(dir, 'merged.pdf');
