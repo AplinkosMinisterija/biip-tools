@@ -2,7 +2,10 @@
 
 import moleculer, { Context } from 'moleculer';
 import { Action, Service } from 'moleculer-decorators';
-import { toReadableStream } from '../utils';
+import puppeteer from 'puppeteer';
+
+// browserless's own /pdf runs puppeteer with a fixed 180 s protocol timeout, too short for a large print.
+const PDF_TIMEOUT_MS = 30 * 60 * 1000;
 
 @Service({
   name: 'pdf',
@@ -126,15 +129,14 @@ export default class PdfService extends moleculer.Service {
       }
     >,
   ) {
-    const host = process.env.CHROME_API_ENDPOINT || 'http://localhost:9321';
-    const pdfUrl = `${host}/pdf`;
+    const wsEndpoint = process.env.CHROME_WS_ENDPOINT || 'ws://localhost:9321';
 
     const { url, height, width, margin, footer, header, landscape } = ctx.params;
 
     const options: any = {
       width: `${height}px`,
       height: `${width}px`,
-      timeout: 1000 * 60 * 10,
+      timeout: PDF_TIMEOUT_MS,
       headerTemplate: header,
       footerTemplate: footer,
       displayHeaderFooter: true,
@@ -148,28 +150,23 @@ export default class PdfService extends moleculer.Service {
       },
     };
 
-    return fetch(pdfUrl, {
-      method: 'POST',
-      body: JSON.stringify({
-        url,
-        options,
-        gotoOptions: {
-          waitUntil: 'networkidle0',
-          timeout: 600000,
-        },
-      }),
-      headers: {
-        'Content-Type': 'application/json',
-      },
-    })
-      .then((response) => {
-        ctx.meta.$responseType = response.headers.get('Content-Type');
-        ctx.meta.$statusCode = response.status;
-        ctx.meta.$statusMessage = response.statusText;
+    const browser = await puppeteer.connect({
+      browserWSEndpoint: `${wsEndpoint}?timeout=${PDF_TIMEOUT_MS}`,
+      protocolTimeout: PDF_TIMEOUT_MS,
+    });
+    const close = () => browser.close().catch(() => undefined);
 
-        return response;
-      })
-      .then((response) => response?.body?.getReader?.())
-      .then((stream) => toReadableStream(stream));
+    try {
+      const page = await browser.newPage();
+      await page.goto(url, { waitUntil: 'networkidle0', timeout: 600000 });
+      const stream = await page.createPDFStream(options);
+      stream.once('end', close);
+      stream.once('error', close);
+      ctx.meta.$responseType = 'application/pdf';
+      return stream;
+    } catch (err) {
+      await close();
+      throw err;
+    }
   }
 }
