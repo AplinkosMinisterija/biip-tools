@@ -162,6 +162,7 @@ export default class PdfService extends moleculer.Service {
       const stream = await page.createPDFStream(options);
       stream.once('end', close);
       stream.once('error', close);
+      stream.once('close', close);
       ctx.meta.$responseType = 'application/pdf';
       return stream;
     } catch (err) {

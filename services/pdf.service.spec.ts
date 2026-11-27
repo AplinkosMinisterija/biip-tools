@@ -67,4 +67,13 @@ describe('pdf.create', () => {
     stream.emit('end');
     expect(browser.close).toHaveBeenCalled();
   });
+
+  it('closes the browser when the stream is destroyed before it ends', async () => {
+    const stream = new EventEmitter();
+    page.createPDFStream.mockResolvedValue(stream);
+
+    await broker.call('pdf.create', { url });
+    stream.emit('close');
+    expect(browser.close).toHaveBeenCalled();
+  });
 });
