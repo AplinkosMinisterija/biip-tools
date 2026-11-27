@@ -84,4 +84,10 @@ describe('screenshot.batch', () => {
       broker.call('screenshot.batch', { url, items, readyTimeout: 3600000 }),
     ).rejects.toBeInstanceOf(Errors.ValidationError);
   });
+
+  it('refuses a step wait below a second', async () => {
+    await expect(
+      broker.call('screenshot.batch', { url, items, readyTimeout: 0 }),
+    ).rejects.toBeInstanceOf(Errors.ValidationError);
+  });
 });

@@ -21,6 +21,10 @@ const BATCH_FUNCTION = `module.exports = async ({ page, context }) => {
   return { data: { images }, type: 'application/json' };
 };`;
 
+// browserless ends a session after CONNECTION_TIMEOUT (600 s), so an answer later than this never comes.
+const BATCH_DEADLINE_MS = 11 * 60 * 1000;
+const BATCH_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+
 @Service({
   name: 'screenshot',
 })
@@ -192,6 +196,7 @@ export default class ScreenshotService extends moleculer.Service {
         convert: true,
         optional: true,
         default: 120000,
+        min: 1000,
         max: 300000,
       },
     },
@@ -209,11 +214,12 @@ export default class ScreenshotService extends moleculer.Service {
     }>,
   ): Promise<{ images: string[] }> {
     const host = process.env.CHROME_API_ENDPOINT || 'http://localhost:9321';
-    const response = await postJson(`${host}/function`, {
-      code: BATCH_FUNCTION,
-      context: ctx.params,
-    });
-    const text = await readText(response);
+    const response = await postJson(
+      `${host}/function`,
+      { code: BATCH_FUNCTION, context: ctx.params },
+      BATCH_DEADLINE_MS,
+    );
+    const text = await readText(response, BATCH_MAX_RESPONSE_BYTES);
     const status = response.statusCode || 0;
 
     if (status < 200 || status > 299) {

@@ -23,7 +23,7 @@ export function toReadableStream(fetchReadable: any): NodeJS.ReadableStream {
 }
 
 // Not fetch: undici gives up after 300 s of waiting for response headers.
-export function postJson(url: string, body: unknown): Promise<IncomingMessage> {
+export function postJson(url: string, body: unknown, timeoutMs: number): Promise<IncomingMessage> {
   const payload = Buffer.from(JSON.stringify(body));
   const send = url.startsWith('https:') ? httpsRequest : httpRequest;
 
@@ -37,15 +37,22 @@ export function postJson(url: string, body: unknown): Promise<IncomingMessage> {
       resolve,
     );
 
+    request.setTimeout(timeoutMs, () => request.destroy(new Error(`${url} timed out`)));
     request.on('error', reject);
     request.end(payload);
   });
 }
 
-export async function readText(stream: IncomingMessage): Promise<string> {
+export async function readText(stream: IncomingMessage, maxBytes: number): Promise<string> {
   const chunks: Buffer[] = [];
+  let size = 0;
 
   for await (const chunk of stream) {
+    size += (chunk as Buffer).length;
+    if (size > maxBytes) {
+      stream.destroy();
+      throw new Error(`Response is larger than ${maxBytes} bytes`);
+    }
     chunks.push(chunk as Buffer);
   }
 
