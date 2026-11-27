@@ -189,13 +189,32 @@ describe('pdf.merge', () => {
   });
 
   it('refuses a part larger than the limit', async () => {
-    process.env.PDF_MERGE_MAX_PART_BYTES = '16';
+    process.env.PDF_MERGE_MAX_BYTES = '16';
     openSource.mockImplementation(async () =>
       Readable.from([Buffer.from('%PDF-1.7 ' + 'x'.repeat(64))]),
     );
 
-    await expect(merge()).rejects.toThrow('larger than');
-    delete process.env.PDF_MERGE_MAX_PART_BYTES;
+    await expect(merge()).rejects.toThrow('more than');
+    delete process.env.PDF_MERGE_MAX_BYTES;
+  });
+
+  it('refuses parts that fit the limit one by one but not together', async () => {
+    process.env.PDF_MERGE_MAX_BYTES = '30';
+    openSource.mockImplementation(async () =>
+      Readable.from([Buffer.from('%PDF-1.7 ' + 'x'.repeat(10))]),
+    );
+
+    await expect(merge()).rejects.toThrow('more than');
+    expect(openSource).toHaveBeenCalledTimes(2);
+    delete process.env.PDF_MERGE_MAX_BYTES;
+  });
+
+  it('removes the parts once they are joined, before numbering', async () => {
+    await merge();
+
+    const [joinCall] = qpdfCalls();
+    expect(existsSync(joinCall[2])).toBe(false);
+    expect(existsSync(joinCall[3])).toBe(false);
   });
 
   it.each(['0', 'abc', '200001'])('refuses a joined PDF reporting %s pages', async (count) => {

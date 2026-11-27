@@ -64,24 +64,27 @@ async function countPages(path: string) {
   return pages;
 }
 
-function maxPartBytes() {
-  return Number(process.env.PDF_MERGE_MAX_PART_BYTES) || 2 * 1024 * 1024 * 1024;
+// One budget for the whole merge, so many parts cannot each spend it; a request of every prod place joins to ~20 GB.
+function maxMergeBytes() {
+  return Number(process.env.PDF_MERGE_MAX_BYTES) || 32 * 1024 ** 3;
 }
 
-async function downloadPart(url: string, path: string) {
-  const limit = maxPartBytes();
-  let size = 0;
+async function downloadPart(url: string, path: string, budget: { remaining: number }) {
   let head = Buffer.alloc(0);
   const checked = new Transform({
     transform(chunk: Buffer, _encoding, done) {
-      size += chunk.length;
+      budget.remaining -= chunk.length;
       if (head.length < 5) head = Buffer.concat([head, chunk]).subarray(0, 5);
       if (head.length >= 5 && head.toString('latin1') !== '%PDF-') {
         return done(new Errors.MoleculerError('a part is not a PDF', 422, 'PART_NOT_PDF'));
       }
-      if (size > limit) {
+      if (budget.remaining < 0) {
         return done(
-          new Errors.MoleculerError(`a part is larger than ${limit} bytes`, 413, 'PART_TOO_LARGE'),
+          new Errors.MoleculerError(
+            `the parts are more than ${maxMergeBytes()} bytes`,
+            413,
+            'PARTS_TOO_LARGE',
+          ),
         );
       }
       done(null, chunk);
@@ -277,12 +280,14 @@ export default class PdfService extends moleculer.Service {
 
     try {
       const files = parts.map((_, index) => join(dir, `part-${index}.pdf`));
+      const budget = { remaining: maxMergeBytes() };
       for (const [index, url] of parts.entries()) {
-        await downloadPart(url, files[index]);
+        await downloadPart(url, files[index], budget);
       }
 
       const merged = join(dir, 'merged.pdf');
       await run('qpdf', ['--empty', '--pages', ...files, '--', merged]);
+      await Promise.all(files.map((file) => fsp.rm(file)));
       const pageCount = await countPages(merged);
 
       const numbers = join(dir, 'numbers.pdf');
