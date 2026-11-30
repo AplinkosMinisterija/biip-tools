@@ -223,6 +223,13 @@ describe('pdf.merge', () => {
     expect(openSource).not.toHaveBeenCalled();
   });
 
+  it('refuses a footer longer than any page footer, as each page of the numbers copies it', async () => {
+    await expect(merge({ footer: 'x'.repeat(20001) })).rejects.toBeInstanceOf(
+      Errors.ValidationError,
+    );
+    expect(openSource).not.toHaveBeenCalled();
+  });
+
   it('refuses a part from a host that is not allowed, before downloading anything', async () => {
     await expect(
       broker.call('pdf.merge', { parts: ['http://evil.test/x.pdf'], footer: '', ...layout }),
