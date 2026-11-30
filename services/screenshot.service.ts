@@ -116,7 +116,8 @@ export default class ScreenshotService extends moleculer.Service {
         default: false,
       },
     },
-    rest: ['GET /'],
+    // POST too: a map of a large group of single observations carries thousands of ids in its url.
+    rest: ['GET /', 'POST /'],
     timeout: 0,
   })
   async get(

@@ -2,6 +2,7 @@ import { createServer, Server, ServerResponse } from 'http';
 import { Errors, ServiceBroker } from 'moleculer';
 import { AddressInfo } from 'net';
 import ScreenshotService from './screenshot.service';
+import { postJson } from '../utils';
 
 describe('screenshot.batch', () => {
   const broker = new ServiceBroker({ logger: false });
@@ -98,5 +99,62 @@ describe('screenshot.batch', () => {
     await expect(
       broker.call('screenshot.batch', { url, items, readyTimeout: 0 }),
     ).rejects.toBeInstanceOf(Errors.ValidationError);
+  });
+});
+
+describe('screenshot through the gateway', () => {
+  const originalPort = process.env.PORT;
+  const originalFetch = global.fetch;
+  let broker: ServiceBroker;
+  let gateway: string;
+  let browserlessBody = '';
+
+  beforeAll(async () => {
+    process.env.PORT = '0';
+    global.fetch = jest.fn(async (_url: unknown, init?: { body?: unknown }) => {
+      browserlessBody = String(init?.body);
+      return {
+        status: 200,
+        statusText: 'OK',
+        headers: { get: () => 'image/jpeg' },
+        body: { getReader: () => ({ read: async () => ({ done: true }) }) },
+      };
+    }) as unknown as typeof fetch;
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { default: ApiService } = require('./api.service');
+    broker = new ServiceBroker({ logger: false });
+    broker.createService(ScreenshotService);
+    const api = broker.createService(ApiService) as unknown as { server: Server };
+    await broker.start();
+    gateway = `http://127.0.0.1:${(api.server.address() as AddressInfo).port}/tools`;
+    // autoAliases builds the routes a moment after the services start.
+    for (let tries = 0; tries < 50; tries += 1) {
+      const aliases: Array<{ fullPath: string }> = await broker.call('api.listAliases');
+      if (aliases.some(({ fullPath }) => fullPath === '/tools/screenshot')) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  });
+  afterAll(async () => {
+    await broker.stop();
+    process.env.PORT = originalPort;
+    global.fetch = originalFetch;
+  });
+
+  it('takes a map url too long for a query string in a POST body', async () => {
+    const ids = Array.from({ length: 8000 }, (_, index) => 100000 + index);
+    const url = `https://maps.example.test/rusys?screenshot=1&informationalForm=${encodeURIComponent(
+      JSON.stringify({ $in: ids }),
+    )}`;
+
+    const response = await postJson(
+      `${gateway}/screenshot`,
+      { url, waitFor: '#image-canvas-0', type: 'jpeg', quality: 75 },
+      10000,
+    );
+    response.resume();
+
+    expect(url.length).toBeGreaterThan(60000);
+    expect(response.statusCode).toBe(200);
+    expect(JSON.parse(browserlessBody).url).toBe(url);
   });
 });
