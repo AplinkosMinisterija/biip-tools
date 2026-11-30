@@ -62,6 +62,14 @@ describe('pdf.create', () => {
     );
   });
 
+  it('refuses to print a page that answered with an error', async () => {
+    page.goto.mockResolvedValue({ ok: () => false, status: () => 404 });
+
+    await expect(broker.call('pdf.create', { url })).rejects.toThrow('404');
+    expect(page.createPDFStream).not.toHaveBeenCalled();
+    expect(browser.close).toHaveBeenCalled();
+  });
+
   it('closes the browser when navigation fails', async () => {
     page.goto.mockRejectedValue(new Error('Navigation timeout of 600000 ms exceeded'));
 

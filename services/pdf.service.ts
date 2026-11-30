@@ -240,7 +240,15 @@ export default class PdfService extends moleculer.Service {
 
     try {
       const page = await browser.newPage();
-      await page.goto(url, { waitUntil: 'networkidle0', timeout: 600000 });
+      const response = await page.goto(url, { waitUntil: 'networkidle0', timeout: 600000 });
+      // Chrome prints an error page like any other, and it would be saved as the document.
+      if (response && !response.ok()) {
+        throw new Errors.MoleculerError(
+          `the page to print answered ${response.status()}`,
+          502,
+          'PDF_PAGE_FAILED',
+        );
+      }
       const stream = await page.createPDFStream(pdfOptions(ctx.params));
       stream.once('end', close);
       stream.once('error', close);
