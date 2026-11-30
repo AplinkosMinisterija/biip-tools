@@ -2,13 +2,14 @@
 
 import moleculer, { Context } from 'moleculer';
 import { Action, Service } from 'moleculer-decorators';
-import { createReadStream, createWriteStream, promises as fsp } from 'fs';
+import { createWriteStream, promises as fsp } from 'fs';
 import { Errors } from 'moleculer';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import puppeteer, { Browser, PDFOptions } from 'puppeteer';
-import { Transform } from 'stream';
+import { PassThrough, Transform } from 'stream';
 import { pipeline } from 'stream/promises';
+import { PdfConcatenator } from '../utils/pdf-concat';
 import { allowedSourceHosts, openSource, run } from '../utils/vector-export';
 
 // browserless's own /pdf runs puppeteer with a fixed 180 s protocol timeout, too short for a large print.
@@ -93,19 +94,136 @@ async function downloadPart(url: string, path: string, budget: { remaining: numb
   await pipeline(await openSource(url), checked, createWriteStream(path));
 }
 
-// Chrome numbers pages per print, so a joined PDF gets its numbers from one print of blank pages.
-async function printPageNumbers(pageCount: number, layout: PdfLayout, path: string) {
-  const blankPages = '<div></div>'.repeat(pageCount);
+// Measured against Chrome 121's footer frame on an A4 page with 50px margins: text placed here lands on the footer's pixels.
+const NUMBERS_LAYOUT = {
+  margin: 50,
+  pageHeightPx: 1123,
+  topPx: 1076.65,
+  shiftPx: 0.34375,
+  font: 'Ubuntu',
+};
+// A print takes time that grows faster than its length, so numbers print a few hundred pages at a time.
+const NUMBERS_PER_PRINT = 500;
+const PAGE_NUMBER = '<span class="pageNumber"></span>';
+const TOTAL_PAGES = '<span class="totalPages"></span>';
+
+function assertNumbersLayout({ margin, landscape }: PdfLayout) {
+  if (
+    landscape ||
+    margin?.bottom !== NUMBERS_LAYOUT.margin ||
+    margin?.right !== NUMBERS_LAYOUT.margin
+  ) {
+    throw new Errors.MoleculerClientError(
+      'page numbers are placed only on portrait A4 with 50px bottom and right margins',
+      422,
+      'PDF_MERGE_LAYOUT',
+    );
+  }
+}
+
+// The footer's own markup, numbers written in: Chrome fills the same spans, so each run of text matches.
+function numbersHtml(footer: string, first: number, count: number, total: number) {
+  const styleEnd = footer.lastIndexOf('</style>');
+  const at = styleEnd < 0 ? 0 : styleEnd + '</style>'.length;
+  const { margin, pageHeightPx, topPx, shiftPx, font } = NUMBERS_LAYOUT;
+  const pages = Array.from({ length: count }, (_, index) => {
+    const markup = footer
+      .slice(at)
+      .replace(PAGE_NUMBER, `<span class="pageNumber">${first + index}</span>`)
+      .replace(TOTAL_PAGES, `<span class="totalPages">${total}</span>`);
+    return `<div class="page"><div class="n">${markup}</div></div>`;
+  });
+  const style =
+    `html,body{margin:0;padding:0}` +
+    `.page{position:relative;height:${pageHeightPx}px;overflow:hidden;break-after:page}` +
+    `.page:last-child{break-after:auto}` +
+    `.n{position:absolute;left:-${shiftPx}px;right:${shiftPx}px;top:${topPx}px;height:${margin}px;display:flex;align-items:center}` +
+    `.n,.n *{font-family:${font}}`;
+  return `<!DOCTYPE html><html><head>${footer.slice(
+    0,
+    at,
+  )}<style>${style}</style></head><body>${pages.join('')}</body></html>`;
+}
+
+async function printNumbers(layout: PdfLayout, html: string, path: string) {
   const browser = await connectBrowser();
   try {
     const page = await browser.newPage();
-    await page.setContent(
-      `<!DOCTYPE html><html><head><style>div{break-after:page;height:1px}div:last-child{break-after:auto}</style></head><body>${blankPages}</body></html>`,
-    );
-    await page.pdf({ ...pdfOptions(layout), path });
+    await page.setContent(html);
+    await page.pdf({
+      ...pdfOptions(layout),
+      displayHeaderFooter: false,
+      margin: { top: '0px', right: '0px', bottom: '0px', left: '0px' },
+      path,
+    });
   } finally {
     await browser.close().catch(() => undefined);
   }
+}
+
+// Chrome numbers pages per print, so a part gets its place in the whole written into each page.
+async function numberPart(
+  layout: PdfLayout,
+  part: string,
+  first: number,
+  count: number,
+  total: number,
+) {
+  const prints: string[] = [];
+  for (let from = 0; from < count; from += NUMBERS_PER_PRINT) {
+    const length = Math.min(NUMBERS_PER_PRINT, count - from);
+    const print = `${part}.numbers-${from}.pdf`;
+    await printNumbers(layout, numbersHtml(layout.footer, first + from, length, total), print);
+    const printed = await countPages(print);
+    if (printed !== length) {
+      throw new Errors.MoleculerError(
+        `page numbers cover ${printed} pages of ${length}`,
+        500,
+        'PDF_PAGE_NUMBERS_MISMATCH',
+      );
+    }
+    prints.push(print);
+  }
+
+  const numbers = prints.length === 1 ? prints[0] : `${part}.numbers.pdf`;
+  if (prints.length > 1) await run('qpdf', ['--empty', '--pages', ...prints, '--', numbers]);
+  const numbered = `${part}.numbered.pdf`;
+  // Object by object is how PdfConcatenator reads a part.
+  await run('qpdf', ['--object-streams=disable', part, '--overlay', numbers, '--', numbered]);
+  return numbered;
+}
+
+async function writeMerged(
+  layout: PdfLayout,
+  parts: string[],
+  pageCounts: number[],
+  dir: string,
+  out: PassThrough,
+) {
+  const total = pageCounts.reduce((sum, count) => sum + count, 0);
+  const concatenator = new PdfConcatenator(out);
+  const budget = { remaining: maxMergeBytes() };
+  let first = 1;
+  for (const [index, url] of parts.entries()) {
+    const partDir = await fsp.mkdtemp(join(dir, `part-${index}-`));
+    const part = join(partDir, 'part.pdf');
+    await downloadPart(url, part, budget);
+    if ((await countPages(part)) !== pageCounts[index]) {
+      throw new Errors.MoleculerError('a part changed while merging', 409, 'PART_CHANGED');
+    }
+    await concatenator.append(await numberPart(layout, part, first, pageCounts[index], total));
+    await fsp.rm(partDir, { recursive: true, force: true });
+    first += pageCounts[index];
+  }
+  if (concatenator.pageCount !== total) {
+    throw new Errors.MoleculerError(
+      `the joined PDF has ${concatenator.pageCount} pages of ${total}`,
+      500,
+      'PDF_PAGE_COUNT_MISMATCH',
+    );
+  }
+  await concatenator.finish();
+  out.end();
 }
 
 const LAYOUT_PARAMS = {
@@ -283,42 +401,39 @@ export default class PdfService extends moleculer.Service {
       }
     }
 
+    assertNumbersLayout(ctx.params);
+
     const dir = await fsp.mkdtemp(join(tmpdir(), 'pdf-merge-'));
     const cleanup = () => fsp.rm(dir, { recursive: true, force: true }).catch(() => undefined);
 
+    // Counted first, as every page shows the total; each part is then fetched again, so disk holds one part.
+    const pageCounts: number[] = [];
     try {
-      const files = parts.map((_, index) => join(dir, `part-${index}.pdf`));
       const budget = { remaining: maxMergeBytes() };
       for (const [index, url] of parts.entries()) {
-        await downloadPart(url, files[index], budget);
+        const part = join(dir, `count-${index}.pdf`);
+        await downloadPart(url, part, budget);
+        pageCounts.push(await countPages(part));
+        await fsp.rm(part);
       }
-
-      const merged = join(dir, 'merged.pdf');
-      await run('qpdf', ['--empty', '--pages', ...files, '--', merged]);
-      await Promise.all(files.map((file) => fsp.rm(file)));
-      const pageCount = await countPages(merged);
-
-      const numbers = join(dir, 'numbers.pdf');
-      await printPageNumbers(pageCount, ctx.params, numbers);
-      const numberedPages = await countPages(numbers);
-      if (numberedPages !== pageCount) {
+      const total = pageCounts.reduce((sum, count) => sum + count, 0);
+      if (total > MAX_MERGED_PAGES) {
         throw new Errors.MoleculerError(
-          `page numbers cover ${numberedPages} pages of ${pageCount}`,
-          500,
-          'PDF_PAGE_NUMBERS_MISMATCH',
+          `a PDF of ${total} pages is out of range`,
+          422,
+          'PDF_PAGES_OUT_OF_RANGE',
         );
       }
-
-      const final = join(dir, 'final.pdf');
-      await run('qpdf', [merged, '--overlay', numbers, '--', final]);
-
-      const stream = createReadStream(final);
-      stream.once('close', cleanup);
-      ctx.meta.$responseType = 'application/pdf';
-      return stream;
     } catch (err) {
       await cleanup();
       throw err;
     }
+
+    const out = new PassThrough();
+    writeMerged(ctx.params, parts, pageCounts, dir, out)
+      .catch((err: Error) => out.destroy(err))
+      .finally(cleanup);
+    ctx.meta.$responseType = 'application/pdf';
+    return out;
   }
 }

@@ -1,7 +1,7 @@
 import { EventEmitter } from 'events';
 import { existsSync, writeFileSync } from 'fs';
 import { dirname } from 'path';
-import { Readable } from 'stream';
+import { PassThrough, Readable } from 'stream';
 import { Errors, ServiceBroker } from 'moleculer';
 
 const page = { goto: jest.fn(), createPDFStream: jest.fn(), setContent: jest.fn(), pdf: jest.fn() };
@@ -15,6 +15,25 @@ jest.mock('../utils/vector-export', () => ({
   allowedSourceHosts: () => ['minio.test'],
   openSource: (url: string) => openSource(url),
   run: (command: string, args: string[]) => run(command, args),
+}));
+
+const mockAppended: string[] = [];
+const mockPartPages = (path: string) => mockPages[Number(/part-(\d+)-/.exec(path)?.[1])];
+let mockPages: number[] = [];
+jest.mock('../utils/pdf-concat', () => ({
+  PdfConcatenator: jest.fn().mockImplementation((out: PassThrough) => {
+    const concatenator = {
+      pageCount: 0,
+      append: jest.fn(async (path: string) => {
+        mockAppended.push(path);
+        concatenator.pageCount += mockPartPages(path);
+      }),
+      finish: jest.fn(async () => {
+        out.write('%PDF joined %%EOF');
+      }),
+    };
+    return concatenator;
+  }),
 }));
 
 import PdfService from './pdf.service';
@@ -101,18 +120,32 @@ describe('pdf.merge', () => {
   const broker = new ServiceBroker({ logger: false });
   broker.createService(PdfService);
   const parts = ['http://minio.test/a.pdf?sig=1', 'http://minio.test/b.pdf?sig=2'];
-  let pages: { merged: number; numbers: number };
+  const layout = { margin: { top: 50, bottom: 50, left: 50, right: 50 } };
+  let html: string[];
+  let extraNumberPages: number;
 
   beforeAll(() => broker.start());
   afterAll(() => broker.stop());
   beforeEach(() => {
     jest.clearAllMocks();
-    pages = { merged: 3, numbers: 3 };
+    mockAppended.length = 0;
+    mockPages = [3, 2];
+    html = [];
+    extraNumberPages = 0;
     openSource.mockImplementation(async () => Readable.from([Buffer.from('%PDF-1.7')]));
+    page.setContent.mockImplementation(async (content: string) => html.push(content));
+    page.pdf.mockImplementation(async ({ path }: { path: string }) => writeFileSync(path, '%PDF'));
     run.mockImplementation(async (_command: string, args: string[]) => {
-      if (args[0] === '--show-npages')
-        return `${args[1].endsWith('numbers.pdf') ? pages.numbers : pages.merged}\n`;
-      if (args.includes('--overlay')) writeFileSync(args[args.length - 1], '%PDF-1.7 final');
+      if (args[0] === '--show-npages') {
+        const file = args[1];
+        if (/numbers-\d+\.pdf$/.test(file)) {
+          const printed = html[html.length - 1].match(/class="page"/g)?.length ?? 0;
+          return `${printed + extraNumberPages}\n`;
+        }
+        const index = Number(/(?:count-|part-)(\d+)/.exec(file)?.[1]);
+        return `${mockPages[index]}\n`;
+      }
+      writeFileSync(args[args.length - 1], '%PDF');
       return '';
     });
   });
@@ -120,80 +153,87 @@ describe('pdf.merge', () => {
   const merge = (extra: object = {}) =>
     broker.call('pdf.merge', {
       parts,
-      footer: '<b>n</b>',
+      footer:
+        '<style>b{}</style><div>Nr. 7 <span class="pageNumber"></span>/<span class="totalPages"></span></div>',
+      ...layout,
       ...extra,
     }) as Promise<NodeJS.ReadableStream>;
-  const qpdfCalls = () => run.mock.calls.map(([, args]) => args as string[]);
+  const read = async (stream: NodeJS.ReadableStream) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) chunks.push(Buffer.from(chunk as Buffer));
+    return Buffer.concat(chunks).toString('latin1');
+  };
+  const numbersOn = (content: string) =>
+    [...content.matchAll(/pageNumber">(\d+)<\/span>\/<span class="totalPages">(\d+)</g)].map(
+      ([, number, total]) => `${number}/${total}`,
+    );
 
-  it('joins the parts in order with qpdf', async () => {
-    await merge();
+  it('writes each page its number where the footer would, counting on from the parts before', async () => {
+    await read(await merge());
 
-    expect(qpdfCalls()[0]).toEqual([
-      '--empty',
-      '--pages',
-      expect.stringMatching(/part-0\.pdf$/),
-      expect.stringMatching(/part-1\.pdf$/),
-      '--',
-      expect.stringMatching(/merged\.pdf$/),
+    expect(html.map(numbersOn)).toEqual([
+      ['1/5', '2/5', '3/5'],
+      ['4/5', '5/5'],
     ]);
-  });
-
-  it('prints as many numbered pages as the joined PDF has', async () => {
-    await merge();
-
-    expect((page.setContent.mock.calls[0][0] as string).match(/<div><\/div>/g)).toHaveLength(3);
     expect(page.pdf).toHaveBeenCalledWith(
       expect.objectContaining({
-        footerTemplate: '<b>n</b>',
-        displayHeaderFooter: true,
-        path: expect.stringMatching(/numbers\.pdf$/),
+        displayHeaderFooter: false,
+        margin: { top: '0px', right: '0px', bottom: '0px', left: '0px' },
       }),
     );
   });
 
-  it('overlays the numbers on the joined PDF', async () => {
-    await merge();
+  it('prints the numbers of a long part a few hundred pages at a time', async () => {
+    mockPages = [1200, 1];
+    await read(await merge());
 
-    expect(qpdfCalls()).toContainEqual([
-      expect.stringMatching(/merged\.pdf$/),
-      '--overlay',
-      expect.stringMatching(/numbers\.pdf$/),
+    expect(html.slice(0, 3).map((content) => numbersOn(content).length)).toEqual([500, 500, 200]);
+    expect(numbersOn(html[1])[0]).toBe('501/1201');
+    expect(run.mock.calls.map(([, args]) => args as string[])).toContainEqual([
+      '--empty',
+      '--pages',
+      expect.stringMatching(/numbers-0\.pdf$/),
+      expect.stringMatching(/numbers-500\.pdf$/),
+      expect.stringMatching(/numbers-1000\.pdf$/),
       '--',
-      expect.stringMatching(/final\.pdf$/),
+      expect.stringMatching(/numbers\.pdf$/),
     ]);
   });
 
-  it('refuses to save a PDF whose numbers do not line up with its pages', async () => {
-    pages.numbers = 4;
+  it('overlays the numbers on each part and joins the parts in order', async () => {
+    const joined = await read(await merge());
 
-    await expect(merge()).rejects.toThrow('page');
+    expect(mockAppended).toEqual([
+      expect.stringMatching(/part-0-.*numbered\.pdf$/),
+      expect.stringMatching(/part-1-.*numbered\.pdf$/),
+    ]);
+    expect(run.mock.calls.map(([, args]) => args as string[])).toContainEqual([
+      '--object-streams=disable',
+      expect.stringMatching(/part-0-.*part\.pdf$/),
+      '--overlay',
+      expect.stringMatching(/numbers-0\.pdf$/),
+      '--',
+      expect.stringMatching(/numbered\.pdf$/),
+    ]);
+    expect(joined).toContain('%%EOF');
+  });
+
+  it('refuses a layout it has no number placement for, before downloading anything', async () => {
+    await expect(merge({ margin: { bottom: 40, right: 50 } })).rejects.toThrow('margins');
+    expect(openSource).not.toHaveBeenCalled();
   });
 
   it('refuses a part from a host that is not allowed, before downloading anything', async () => {
     await expect(
-      broker.call('pdf.merge', { parts: ['http://evil.test/x.pdf'], footer: '' }),
+      broker.call('pdf.merge', { parts: ['http://evil.test/x.pdf'], footer: '', ...layout }),
     ).rejects.toBeInstanceOf(Errors.MoleculerClientError);
     expect(openSource).not.toHaveBeenCalled();
   });
 
-  it('removes its temp files once the PDF has been read', async () => {
-    const stream = await merge();
-    const dir = dirname(qpdfCalls()[0][5]);
-    expect(existsSync(dir)).toBe(true);
-
-    await new Promise((resolve) => {
-      stream.on('close', resolve);
-      stream.resume();
-    });
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(existsSync(dir)).toBe(false);
-  });
-
-  it('refuses a part that is not a PDF', async () => {
+  it('refuses a part that is not a PDF before it starts answering', async () => {
     openSource.mockImplementation(async () => Readable.from([Buffer.from('<html>error</html>')]));
 
     await expect(merge()).rejects.toThrow('not a PDF');
-    expect(run).not.toHaveBeenCalled();
   });
 
   it('refuses a part larger than the limit', async () => {
@@ -217,20 +257,37 @@ describe('pdf.merge', () => {
     delete process.env.PDF_MERGE_MAX_BYTES;
   });
 
-  it('removes the parts once they are joined, before numbering', async () => {
-    await merge();
-
-    const [joinCall] = qpdfCalls();
-    expect(existsSync(joinCall[2])).toBe(false);
-    expect(existsSync(joinCall[3])).toBe(false);
-  });
-
-  it.each(['0', 'abc', '200001'])('refuses a joined PDF reporting %s pages', async (count) => {
-    run.mockImplementation(async (_command: string, args: string[]) =>
-      args[0] === '--show-npages' ? `${count}\n` : '',
-    );
+  it.each([0, Number.NaN, 200001])('refuses a part reporting %s pages', async (count) => {
+    mockPages = [count, 2];
 
     await expect(merge()).rejects.toThrow('pages');
     expect(page.pdf).not.toHaveBeenCalled();
+  });
+
+  it('refuses more than 200,000 pages in all', async () => {
+    mockPages = [150000, 60000];
+
+    await expect(merge()).rejects.toThrow('out of range');
+    expect(page.pdf).not.toHaveBeenCalled();
+  });
+
+  it('breaks the answer, not a clean end, when numbers do not line up with a part', async () => {
+    extraNumberPages = 1;
+
+    await expect(read(await merge())).rejects.toThrow('page numbers');
+  });
+
+  it('breaks the answer when a part fails while it is being joined', async () => {
+    page.pdf.mockRejectedValue(new Error('chrome died'));
+
+    await expect(read(await merge())).rejects.toThrow('chrome died');
+  });
+
+  it('removes its temp files once the PDF is written', async () => {
+    await read(await merge());
+    const dir = dirname((run.mock.calls[0][1] as string[])[1]);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(existsSync(dir)).toBe(false);
   });
 });
