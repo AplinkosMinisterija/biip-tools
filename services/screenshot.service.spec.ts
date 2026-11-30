@@ -73,6 +73,15 @@ describe('screenshot.batch', () => {
     await expect(broker.call('screenshot.batch', { url, items })).rejects.toThrow('400');
   });
 
+  it('keeps the answer of browserless, which can quote the url and its token, out of the error', async () => {
+    respond = (res) => {
+      res.statusCode = 400;
+      res.end(`net::ERR_FAILED at ${url}&auth=token`);
+    };
+
+    await expect(broker.call('screenshot.batch', { url, items })).rejects.not.toThrow('auth=token');
+  });
+
   it('rejects an empty item list', async () => {
     await expect(broker.call('screenshot.batch', { url, items: [] })).rejects.toBeInstanceOf(
       Errors.ValidationError,

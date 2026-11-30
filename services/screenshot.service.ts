@@ -223,8 +223,9 @@ export default class ScreenshotService extends moleculer.Service {
     const status = response.statusCode || 0;
 
     if (status < 200 || status > 299) {
+      // Not the body: browserless quotes the failed url, and the batch url carries an auth token.
       throw new Errors.MoleculerError(
-        `Screenshot batch failed with ${status}: ${text.slice(0, 300)}`,
+        `Screenshot batch failed with ${status}`,
         502,
         'SCREENSHOT_BATCH_FAILED',
       );
